@@ -11,9 +11,8 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Hea
 from pydantic import BaseModel
 
 import db
-from Backend.ragpipeline import read_pdfs, chunk_pdfs, list_documents
+from ragpipeline import read_pdfs, chunk_pdfs, list_documents
 from agent import run_agent
-
 load_dotenv()
 
 SECRET_KEY = os.getenv('JWT_SECRET', 'change-this-secret')

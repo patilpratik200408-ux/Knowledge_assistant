@@ -1,7 +1,7 @@
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, ToolMessage
 
-from Backend.ragpipeline import llm, collection
+from ragpipeline import llm, collection
 
 
 SYSTEM_PROMPT = '''
