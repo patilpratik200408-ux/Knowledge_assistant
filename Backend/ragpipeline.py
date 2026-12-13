@@ -1,0 +1,107 @@
+from langchain_groq import ChatGroq
+from PyPDF2 import PdfReader
+import chromadb
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from dotenv import load_dotenv
+
+load_dotenv()
+
+llm = ChatGroq(model='openai/gpt-oss-120b')
+
+client = chromadb.PersistentClient(path='./chroma_db')
+
+collection = client.get_or_create_collection('enterprise_knowledge')
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=1000,
+    chunk_overlap=200
+)
+
+
+def read_pdfs(uploaded_files, file_names):
+
+    pdf_texts = []
+
+    for uploaded_file, file_name in zip(uploaded_files, file_names):
+
+        reader = PdfReader(uploaded_file)
+
+        text = ''
+
+        for page in reader.pages:
+            text = text + (page.extract_text() or '')
+
+        pdf_texts.append({'file': file_name, 'text': text})
+
+    return pdf_texts
+
+
+def chunk_pdfs(pdf_texts, user_id):
+
+    results = []
+
+    for pdf in pdf_texts:
+
+        chunks = splitter.split_text(pdf['text'])
+
+        if chunks:
+            collection.upsert(
+                documents=chunks,
+                ids=[str(user_id) + '_' + pdf['file'] + '_c' + str(i) for i in range(len(chunks))],
+                metadatas=[{'source': pdf['file'], 'user_id': user_id} for i in range(len(chunks))]
+            )
+
+        results.append({'file': pdf['file'], 'chunks': len(chunks)})
+
+    return results
+
+
+def list_documents(user_id):
+
+    metas = collection.get(where={'user_id': user_id}, include=['metadatas'])['metadatas']
+
+    return sorted(set(m['source'] for m in metas))
+
+
+def get_answer(question, history, user_id):
+
+    if not collection.get(where={'user_id': user_id}, limit=1)['ids']:
+        return ('First upload a PDF, then ask your question.', '', [])
+
+    last_question = [m['content'] for m in history if m['role'] == 'user'][-1:]
+    search_text = ' '.join(last_question + [question])
+
+    result = collection.query(
+        query_texts=[search_text],
+        n_results=4,
+        where={'user_id': user_id}
+    )
+
+    context = '\n\n'.join(result['documents'][0])
+
+    sources = []
+    for meta in result['metadatas'][0]:
+        if {'source': meta['source']} not in sources:
+            sources.append({'source': meta['source']})
+
+    chat_history = '\n'.join(m['role'] + ': ' + m['content'] for m in history[-6:])
+
+    prompt = '''
+    I will provide you question, previous chat history and the context which
+    may have answer of given question.
+
+    You have to generate answer in 2 lines with respect to given context. Use
+    chat history only to understand follow-up questions. If you dont find
+    answer in given context, just reply "Answer Not found in given context".
+
+    chat history:{}
+    question:{}
+    context:{}
+    '''.format(chat_history, question, context)
+
+    result = llm.invoke(prompt)
+
+    if 'Answer Not found' in result.content:
+        sources = []
+
+    return (result.content, context, sources)
