@@ -80,6 +80,12 @@ def check_session(session_id, user):
     if not db.session_belongs(session_id, user['user_id']):
         raise HTTPException(status_code=404, detail='Chat not found')
 
+@app.get("/")
+def home():
+    return {
+        "message": "Enterprise Knowledge Assistant API is running successfully!",
+        "status": "active"
+    }
 
 @app.get('/health')
 def health():
