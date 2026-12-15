@@ -36,25 +36,72 @@ def read_pdfs(uploaded_files, file_names):
     return pdf_texts
 
 
+# def chunk_pdfs(pdf_texts, user_id):
+
+#     results = []
+
+#     for pdf in pdf_texts:
+
+#         chunks = splitter.split_text(pdf['text'])
+
+#         if chunks:
+#             collection.upsert(
+#                 documents=chunks,
+#                 ids=[str(user_id) + '_' + pdf['file'] + '_c' + str(i) for i in range(len(chunks))],
+#                 metadatas=[{'source': pdf['file'], 'user_id': user_id} for i in range(len(chunks))]
+#             )
+
+#         results.append({'file': pdf['file'], 'chunks': len(chunks)})
+
+#     return results
+
+
+## for btach size ;;
+
 def chunk_pdfs(pdf_texts, user_id):
 
     results = []
+
+    batch_size = 32
 
     for pdf in pdf_texts:
 
         chunks = splitter.split_text(pdf['text'])
 
-        if chunks:
+        total_chunks = len(chunks)
+
+        for i in range(0, total_chunks, batch_size):
+
+            batch_chunks = chunks[i:i + batch_size]
+
+            batch_ids = [
+                f"{user_id}_{pdf['file']}_c{j}"
+                for j in range(i, i + len(batch_chunks))
+            ]
+
+            batch_metadatas = [
+                {
+                    'source': pdf['file'],
+                    'user_id': user_id
+                }
+                for _ in batch_chunks
+            ]
+
             collection.upsert(
-                documents=chunks,
-                ids=[str(user_id) + '_' + pdf['file'] + '_c' + str(i) for i in range(len(chunks))],
-                metadatas=[{'source': pdf['file'], 'user_id': user_id} for i in range(len(chunks))]
+                documents=batch_chunks,
+                ids=batch_ids,
+                metadatas=batch_metadatas
             )
 
-        results.append({'file': pdf['file'], 'chunks': len(chunks)})
+        results.append({
+            'file': pdf['file'],
+            'chunks': total_chunks
+        })
 
     return results
 
+
+## for batch size
 
 def list_documents(user_id):
 
