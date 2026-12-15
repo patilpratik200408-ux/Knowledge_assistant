@@ -29,7 +29,7 @@ def process_pdfs(uploaded_files, file_names, user_id):
 
     results = []
 
-    batch_size = 64
+    batch_size = 8
 
     for uploaded_file, file_name in zip(uploaded_files, file_names):
 
