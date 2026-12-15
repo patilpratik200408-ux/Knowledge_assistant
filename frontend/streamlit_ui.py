@@ -7,7 +7,7 @@ API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 
 st.set_page_config(page_title="Knowledge Assistant", page_icon="✦", layout="centered",
                    initial_sidebar_state="expanded")
-st.caption(f"Backend: {API_URL}")
+
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap');
@@ -204,13 +204,20 @@ def auth_form(mode):
                 st.error(f"Cannot reach {API_URL}\n\n{e}")
                 return
 
+            try:
+                data = res.json()
+            except ValueError:
+                st.error(f"Backend error {res.status_code}: {res.text[:200]}")
+                return
+
             if res.ok:
-                st.session_state.token = res.json()["token"]
-                st.session_state.username = res.json()["username"]
+                st.session_state.token = data["token"]
+                st.session_state.username = data["username"]
                 st.rerun()
             else:
-                st.error(res.json().get("detail", "Something went wrong"))
-                
+                st.error(data.get("detail", "Something went wrong"))
+
+
 if not st.session_state.token:
     st.markdown("""
         <div class="login-hero">
@@ -227,6 +234,7 @@ if not st.session_state.token:
             auth_form("login")
         with tab2:
             auth_form("signup")
+        st.caption(f"Backend: {API_URL}")
 
     st.stop()
 
@@ -247,8 +255,8 @@ with st.sidebar:
     try:
         sessions = api("GET", "/sessions")["sessions"]
         docs = api("GET", "/documents")["documents"]
-    except requests.RequestException:
-        st.error("API Is Not Working Properly.. `uvicorn api:app --reload` .")
+    except requests.RequestException as e:
+        st.error(f"API error: {e}")
         st.stop()
 
     st.markdown('<div class="side-label">Recents</div>', unsafe_allow_html=True)
@@ -315,7 +323,7 @@ if prompt:
 
     with st.spinner("Thinking..."):
         try:
-            # Navin chat asel tar aadhi MySQL madhe session banva
+            # Navin chat asel tar aadhi database madhe session banva
             if st.session_state.current is None:
                 title = (question or files[0].name)[:40]
                 st.session_state.current = api("POST", "/sessions", json={"title": title})["session_id"]
