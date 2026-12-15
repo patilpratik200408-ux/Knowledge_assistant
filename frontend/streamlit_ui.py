@@ -7,7 +7,7 @@ API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 
 st.set_page_config(page_title="Knowledge Assistant", page_icon="✦", layout="centered",
                    initial_sidebar_state="expanded")
-
+st.caption(f"Backend: {API_URL}")
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap');
@@ -200,9 +200,9 @@ def auth_form(mode):
             try:
                 res = requests.post(f"{API_URL}/{mode}", timeout=30,
                                     json={"username": username, "password": password})
-            except requests.RequestException:
-                st.error("API Is Not Working Properly.. `uvicorn api:app --reload` .")
-                return
+                except requests.RequestException as e:
+                    st.error(f"Cannot reach {API_URL}\n\n{e}")
+                    return
 
             if res.ok:
                 st.session_state.token = res.json()["token"]
