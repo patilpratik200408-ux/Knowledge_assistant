@@ -198,11 +198,11 @@ def auth_form(mode):
 
         if st.form_submit_button(label, use_container_width=True):
             try:
-                res = requests.post(f"{API_URL}/{mode}", timeout=30,
+                res = requests.post(f"{API_URL}/{mode}", timeout=90,
                                     json={"username": username, "password": password})
-                except requests.RequestException as e:
-                    st.error(f"Cannot reach {API_URL}\n\n{e}")
-                    return
+            except requests.RequestException as e:
+                st.error(f"Cannot reach {API_URL}\n\n{e}")
+                return
 
             if res.ok:
                 st.session_state.token = res.json()["token"]
@@ -210,8 +210,7 @@ def auth_form(mode):
                 st.rerun()
             else:
                 st.error(res.json().get("detail", "Something went wrong"))
-
-
+                
 if not st.session_state.token:
     st.markdown("""
         <div class="login-hero">
