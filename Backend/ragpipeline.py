@@ -1,13 +1,27 @@
+import os
+import uuid
+
 from langchain_groq import ChatGroq
 from PyPDF2 import PdfReader
 import chromadb
+
+from google import genai
+from google.genai import types
+
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# LLM
+# Groq LLM
 llm = ChatGroq(model='openai/gpt-oss-120b')
+
+# Gemini Embedding API
+gemini_client = genai.Client(
+    api_key=os.getenv("GEMINI_API_KEY")
+)
+
+EMBEDDING_MODEL = "gemini-embedding-001"
 
 # ChromaDB
 client = chromadb.PersistentClient(path='./chroma_db')
@@ -18,98 +32,116 @@ collection = client.get_or_create_collection(
 
 # Text Splitter
 splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1500,
-    chunk_overlap=100
+    chunk_size=1000,
+    chunk_overlap=200
 )
 
 
-# ---------- PDF Processing (Memory Optimized) ----------
+# Generate Gemini Embeddings
+def generate_embeddings(texts, task_type):
 
-def process_pdfs(uploaded_files, file_names, user_id):
+    response = gemini_client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=texts,
+        config=types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=768
+        )
+    )
+
+    return [item.values for item in response.embeddings]
+
+
+# Read PDFs
+def read_pdfs(uploaded_files, file_names):
+
+    pdf_texts = []
+
+    for uploaded_file, file_name in zip(uploaded_files, file_names):
+
+        reader = PdfReader(uploaded_file)
+
+        text = ''
+
+        for page in reader.pages:
+            text += page.extract_text() or ''
+
+        pdf_texts.append({
+            'file': file_name,
+            'text': text
+        })
+
+    return pdf_texts
+
+
+# Chunk PDFs and Store in ChromaDB
+def chunk_pdfs(pdf_texts, user_id):
 
     results = []
 
     batch_size = 8
 
-    for uploaded_file, file_name in zip(uploaded_files, file_names):
+    for pdf in pdf_texts:
 
-        reader = PdfReader(uploaded_file, strict=False)
+        chunks = splitter.split_text(pdf['text'])
 
-        total_chunks = 0
-        chunk_id = 0
+        total_chunks = len(chunks)
 
-        # Process one page at a time
-        for page_number, page in enumerate(reader.pages, start=1):
+        for i in range(0, total_chunks, batch_size):
 
-            text = page.extract_text() or ''
+            batch_chunks = chunks[i:i + batch_size]
 
-            if not text.strip():
-                del text
-                continue
+            # Gemini document embeddings
+            embeddings = generate_embeddings(
+                batch_chunks,
+                "RETRIEVAL_DOCUMENT"
+            )
 
-            # Create chunks for current page only
-            chunks = splitter.split_text(text)
+            batch_ids = [
+                f"{user_id}_{uuid.uuid4()}"
+                for _ in batch_chunks
+            ]
 
-            # Insert chunks in small batches
-            for i in range(0, len(chunks), batch_size):
+            batch_metadatas = [
+                {
+                    'source': pdf['file'],
+                    'user_id': str(user_id),
+                    'chunk_index': i + j
+                }
+                for j in range(len(batch_chunks))
+            ]
 
-                batch_chunks = chunks[i:i + batch_size]
-
-                batch_ids = [
-                    f"{user_id}_{file_name}_c{chunk_id + j}"
-                    for j in range(len(batch_chunks))
-                ]
-
-                batch_metadatas = [
-                    {
-                        'source': file_name,
-                        'user_id': user_id,
-                        'page': page_number
-                    }
-                    for _ in batch_chunks
-                ]
-
-                collection.upsert(
-                    documents=batch_chunks,
-                    ids=batch_ids,
-                    metadatas=batch_metadatas
-                )
-
-                chunk_id += len(batch_chunks)
-                total_chunks += len(batch_chunks)
-
-            # Release current page data
-            del chunks
-            del text
+            collection.upsert(
+                documents=batch_chunks,
+                embeddings=embeddings,
+                ids=batch_ids,
+                metadatas=batch_metadatas
+            )
 
         results.append({
-            'file': file_name,
+            'file': pdf['file'],
             'chunks': total_chunks
         })
-
-        del reader
 
     return results
 
 
-# ---------- List Documents ----------
-
+# List Uploaded Documents
 def list_documents(user_id):
 
     metas = collection.get(
-        where={'user_id': user_id},
+        where={'user_id': str(user_id)},
         include=['metadatas']
     )['metadatas']
 
     return sorted(set(m['source'] for m in metas))
 
 
-# ---------- RAG Answer ----------
-
+# Search and Generate Answer
 def get_answer(question, history, user_id):
 
     if not collection.get(
-        where={'user_id': user_id},
+        where={'user_id': str(user_id)},
         limit=1
     )['ids']:
 
@@ -119,6 +151,7 @@ def get_answer(question, history, user_id):
             []
         )
 
+    # Previous question for follow-up context
     last_question = [
         m['content']
         for m in history
@@ -127,10 +160,17 @@ def get_answer(question, history, user_id):
 
     search_text = ' '.join(last_question + [question])
 
+    # Gemini query embedding
+    query_embedding = generate_embeddings(
+        [search_text],
+        "RETRIEVAL_QUERY"
+    )[0]
+
+    # ChromaDB similarity search
     result = collection.query(
-        query_texts=[search_text],
+        query_embeddings=[query_embedding],
         n_results=4,
-        where={'user_id': user_id}
+        where={'user_id': str(user_id)}
     )
 
     context = '\n\n'.join(result['documents'][0])
@@ -151,9 +191,11 @@ def get_answer(question, history, user_id):
     I will provide you question, previous chat history and the context which
     may have answer of given question.
 
-    You have to generate answer in 2 lines with respect to given context. Use
-    chat history only to understand follow-up questions. If you dont find
-    answer in given context, just reply "Answer Not found in given context".
+    You have to generate answer in 2 lines with respect to given context.
+    Use chat history only to understand follow-up questions.
+
+    If you dont find answer in given context, just reply
+    "Answer Not found in given context".
 
     chat history:{}
     question:{}

@@ -1,160 +1,258 @@
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, ToolMessage
 
-from ragpipeline import llm, collection
+from ragpipeline import llm, search_documents, list_documents
+import chromadb
 
 
 SYSTEM_PROMPT = '''
-You are an Enterprise Knowledge Assistant. You help the user with the PDF
-documents they have uploaded.
+You are an Enterprise Knowledge Assistant.
+You help users with their uploaded PDF documents.
 
 Rules:
-- For any question about documents, use the tools. Never answer from your own knowledge.
+- For document questions, always use the tools.
 - Use search_documents for normal questions.
-- Use list_documents when the user asks which files they have, or when you need exact file names.
-- Use summarize_document when the user asks for a summary of a file.
-- Use compare_documents when the user wants to compare two files.
-- You can use more than one tool, one after another, if needed.
-- Mention the file name the answer came from.
+- Use list_documents when users ask about uploaded files.
+- Use summarize_document to summarize a file.
+- Use compare_documents to compare two files.
+- You can use multiple tools if needed.
+- Mention the file name used for the answer.
 - Keep answers short and clear.
-- If the tools do not give the answer, reply exactly: "Answer Not found in given context".
--- Never answer from your own general knowledge, even if you know the answer.
-  Answer only from what the tools returned.
-- For greetings or thanks, call list_documents first and then reply normally.
+- If the answer is not available, reply exactly:
+  Answer Not found in given context.
+- Never answer document questions using your own knowledge.
+- For greetings or thanks, respond naturally without searching documents.
 '''
 
 MAX_STEPS = 5
 
 
 def make_tools(user_id, used_sources):
-    """
-    user_id code madhun yeto, LLM kadun nahi.
-    Tyamule agent fakt login zalelya user chech documents vachu shakto.
-    """
 
-    def user_filter(file_name=''):
-        if file_name:
-            return {'$and': [{'user_id': user_id}, {'source': file_name}]}
-        return {'user_id': user_id}
-
+    # Check available PDF files
     def my_files():
-        metas = collection.get(where={'user_id': user_id}, include=['metadatas'])['metadatas']
-        return sorted(set(m['source'] for m in metas))
+        return list_documents(user_id)
 
+    # Check whether file exists
     def file_missing(file_name):
+
         files = my_files()
+
         if file_name not in files:
             return 'File "' + file_name + '" not found. Available files: ' + ', '.join(files)
+
         return None
 
-    def search(query, file_name='', k=4):
-        result = collection.query(
-            query_texts=[query],
-            n_results=k,
-            where=user_filter(file_name)
-        )
-
-        parts = []
-        for text, meta in zip(result['documents'][0], result['metadatas'][0]):
-            used_sources.add(meta['source'])
-            parts.append('[' + meta['source'] + ']\n' + text)
-
-        return '\n\n'.join(parts) if parts else 'No matching content found.'
-
+    # Search tool
     @tool
     def search_documents(query: str, file_name: str = '') -> str:
-        """Search the user's documents for content related to the query.
-        Leave file_name empty to search all files, or give an exact file name to search one file."""
-        if file_name and file_missing(file_name):
-            return file_missing(file_name)
-        return search(query, file_name)
+        """Search uploaded PDF documents. Give an exact file name to search one PDF."""
 
+        if file_name:
+            error = file_missing(file_name)
+
+            if error:
+                return error
+
+        results = search_documents_function(
+            user_id,
+            query,
+            file_name,
+            top_k=4
+        )
+
+        if not results:
+            return 'No matching content found.'
+
+        parts = []
+
+        for chunk in results:
+
+            source = chunk['metadata']['source']
+            page = chunk['metadata'].get('page_number', 'Unknown')
+
+            used_sources.add(source)
+
+            parts.append(
+                '[' + source + ', Page ' + str(page) + ']\n' +
+                chunk['content']
+            )
+
+        return '\n\n'.join(parts)
+
+    # List documents tool
     @tool
-    def list_documents() -> str:
-        """List the names of all PDF files the user has uploaded."""
-        files = my_files()
-        return ', '.join(files) if files else 'The user has not uploaded any documents yet.'
+    def list_documents_tool() -> str:
+        """List all PDF documents uploaded by the user."""
 
+        files = my_files()
+
+        return ', '.join(files) if files else 'No documents uploaded yet.'
+
+    # Summarize document tool
     @tool
     def summarize_document(file_name: str) -> str:
-        """Create a summary of one complete document. Needs the exact file name."""
-        if file_missing(file_name):
-            return file_missing(file_name)
+        """Summarize one PDF document using its exact file name."""
 
-        data = collection.get(where=user_filter(file_name), include=['documents'])
+        error = file_missing(file_name)
 
-        # Chunks la tyanchya kramane laav (id cha shevat: _c0, _c1, ...)
-        pairs = sorted(zip(data['ids'], data['documents']),
-                       key=lambda p: int(p[0].rsplit('_c', 1)[1]))
-        full_text = '\n'.join(text for _, text in pairs)[:12000]
+        if error:
+            return error
+
+        # Search relevant chunks from ChromaDB
+        results = search_documents_function(
+            user_id,
+            'Provide an overview and main points of this document',
+            file_name,
+            top_k=8
+        )
+
+        if not results:
+            return 'No content found in this document.'
+
+        full_text = '\n'.join(
+            chunk['content'] for chunk in results
+        )
 
         used_sources.add(file_name)
 
         summary = llm.invoke(
-            'Summarize this document in 5-6 clear bullet points:\n\n' + full_text
+            'Summarize this document in 5-6 clear bullet points:\n\n'
+            + full_text
         )
+
         return summary.content
 
+    # Compare documents tool
     @tool
     def compare_documents(file_1: str, file_2: str, topic: str) -> str:
-        """Get content about a topic from two different files so they can be compared.
-        Needs exact file names of both files."""
+        """Compare a topic from two PDF documents using their exact file names."""
+
         for name in [file_1, file_2]:
-            if file_missing(name):
-                return file_missing(name)
 
-        return ('--- ' + file_1 + ' ---\n' + search(topic, file_1, k=3) +
-                '\n\n--- ' + file_2 + ' ---\n' + search(topic, file_2, k=3))
+            error = file_missing(name)
 
-    return [search_documents, list_documents, summarize_document, compare_documents]
+            if error:
+                return error
 
+        result_1 = search_documents_function(
+            user_id, topic, file_1, top_k=4
+        )
+
+        result_2 = search_documents_function(
+            user_id, topic, file_2, top_k=4
+        )
+
+        used_sources.add(file_1)
+        used_sources.add(file_2)
+
+        text_1 = '\n'.join(
+            chunk['content'] for chunk in result_1
+        )
+
+        text_2 = '\n'.join(
+            chunk['content'] for chunk in result_2
+        )
+
+        return (
+            '--- ' + file_1 + ' ---\n' + text_1 +
+            '\n\n--- ' + file_2 + ' ---\n' + text_2
+        )
+
+    return [
+        search_documents,
+        list_documents_tool,
+        summarize_document,
+        compare_documents
+    ]
+
+
+# Import search function with separate name
+from ragpipeline import search_documents as search_documents_function
+
+
+# ---------- Run Agent ----------
 
 def run_agent(question, history, user_id):
-    """
-    ReAct loop: LLM vichar karto -> tool vaparto -> result baghto -> parat vichar karto.
-    Tool chi garaj sampli ki final answer deto.
-    """
+
     used_sources = set()
+
     tools = make_tools(user_id, used_sources)
-    tools_by_name = {t.name: t for t in tools}
 
-    llm_first = llm.bind_tools(tools, tool_choice='required')
+    tools_by_name = {
+        t.name: t for t in tools
+    }
+
     llm_with_tools = llm.bind_tools(tools)
-    messages = [SystemMessage(content=SYSTEM_PROMPT)]
+
+    messages = [
+        SystemMessage(content=SYSTEM_PROMPT)
+    ]
+
+    # Add previous chat history
     for m in history[-6:]:
+
         if m['role'] == 'user':
-            messages.append(HumanMessage(content=m['content']))
+            messages.append(
+                HumanMessage(content=m['content'])
+            )
         else:
-            messages.append(AIMessage(content=m['content']))
-    messages.append(HumanMessage(content=question))
+            messages.append(
+                AIMessage(content=m['content'])
+            )
 
-    print('\n❓ Question:', question)
+    messages.append(
+        HumanMessage(content=question)
+    )
 
+    print('\nQuestion:', question)
+
+    # ReAct loop
     for step in range(MAX_STEPS):
 
         response = llm_with_tools.invoke(messages)
+
         messages.append(response)
 
-        # Tool chi garaj nahi -> he final answer
+        # If no tool is needed, return final answer
         if not response.tool_calls:
+
             answer = response.content
-            sources = [{'source': s} for s in sorted(used_sources)]
+
+            sources = [
+                {'source': name}
+                for name in sorted(used_sources)
+            ]
 
             if 'Answer Not found' in answer:
                 sources = []
 
-            print('✅ Final answer ready')
+            print('Final answer ready')
+
             return answer, sources
 
-        # LLM ne sangitlele tools chalva
+        # Execute requested tools
         for call in response.tool_calls:
-            print('🔧 Step', step + 1, '-> Tool:', call['name'], call['args'])
+
+            print(
+                'Step', step + 1,
+                'Tool:', call['name'],
+                call['args']
+            )
 
             try:
-                result = tools_by_name[call['name']].invoke(call['args'])
+                result = tools_by_name[call['name']].invoke(
+                    call['args']
+                )
+
             except Exception as e:
                 result = 'Tool error: ' + str(e)
 
-            messages.append(ToolMessage(content=str(result), tool_call_id=call['id']))
+            messages.append(
+                ToolMessage(
+                    content=str(result),
+                    tool_call_id=call['id']
+                )
+            )
 
     return 'Sorry, I could not complete this request. Please ask in a simpler way.', []

@@ -8,6 +8,7 @@ load_dotenv()
 
 DB_NAME = os.getenv('MYSQL_DB', 'knowledge_assistant')
 
+# TiDB connection configuration
 DB_CONFIG = {
     'host': os.getenv('MYSQL_HOST', 'localhost'),
     'user': os.getenv('MYSQL_USER', 'root'),
@@ -23,6 +24,7 @@ def init_db():
     cur.execute('CREATE DATABASE IF NOT EXISTS ' + DB_NAME)
     cur.execute('USE ' + DB_NAME)
 
+    # Users table
     cur.execute('''
         CREATE TABLE IF NOT EXISTS users (
             id INT AUTO_INCREMENT PRIMARY KEY,
@@ -32,6 +34,7 @@ def init_db():
         )
     ''')
 
+    # Chat sessions table
     cur.execute('''
         CREATE TABLE IF NOT EXISTS chat_sessions (
             id INT AUTO_INCREMENT PRIMARY KEY,
@@ -42,6 +45,7 @@ def init_db():
         )
     ''')
 
+    # Chat messages table
     cur.execute('''
         CREATE TABLE IF NOT EXISTS chat_messages (
             id INT AUTO_INCREMENT PRIMARY KEY,
@@ -59,14 +63,20 @@ def init_db():
     conn.close()
 
 
+# Common database function
 def run(query, params=(), fetch=False):
 
-    conn = mysql.connector.connect(**DB_CONFIG, database=DB_NAME)
+    conn = mysql.connector.connect(
+        **DB_CONFIG,
+        database=DB_NAME
+    )
+
     cur = conn.cursor(dictionary=True)
 
     cur.execute(query, params)
 
     rows = cur.fetchall() if fetch else None
+
     conn.commit()
     last_id = cur.lastrowid
 
@@ -76,8 +86,7 @@ def run(query, params=(), fetch=False):
     return rows if fetch else last_id
 
 
-# ---------- Users ----------
-
+# Users
 def create_user(username, password_hash):
 
     return run(
@@ -97,8 +106,7 @@ def get_user(username):
     return rows[0] if rows else None
 
 
-# ---------- Chat sessions ----------
-
+# Chat sessions
 def create_session(user_id, title):
 
     return run(
@@ -135,12 +143,18 @@ def delete_session(session_id, user_id):
     )
 
 
-# ---------- Messages ----------
+# Chat messages
+def add_message(session_id, role, content, sources=None):
 
-def add_message(session_id, role, content, sources=[]):
+    if sources is None:
+        sources = []
 
     run(
-        'INSERT INTO chat_messages (session_id, role, content, sources) VALUES (%s, %s, %s, %s)',
+        '''
+        INSERT INTO chat_messages
+        (session_id, role, content, sources)
+        VALUES (%s, %s, %s, %s)
+        ''',
         (session_id, role, content, json.dumps(sources))
     )
 
@@ -148,7 +162,12 @@ def add_message(session_id, role, content, sources=[]):
 def get_messages(session_id):
 
     rows = run(
-        'SELECT role, content, sources FROM chat_messages WHERE session_id = %s ORDER BY id',
+        '''
+        SELECT role, content, sources
+        FROM chat_messages
+        WHERE session_id = %s
+        ORDER BY id
+        ''',
         (session_id,),
         fetch=True
     )
