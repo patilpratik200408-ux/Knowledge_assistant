@@ -6,116 +6,125 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# LLM
 llm = ChatGroq(model='openai/gpt-oss-120b')
 
+# ChromaDB
 client = chromadb.PersistentClient(path='./chroma_db')
 
-collection = client.get_or_create_collection('enterprise_knowledge')
+collection = client.get_or_create_collection(
+    'enterprise_knowledge'
+)
 
+# Text Splitter
 splitter = RecursiveCharacterTextSplitter(
     chunk_size=1000,
     chunk_overlap=200
 )
 
 
-def read_pdfs(uploaded_files, file_names):
+# ---------- PDF Processing (Memory Optimized) ----------
 
-    pdf_texts = []
-
-    for uploaded_file, file_name in zip(uploaded_files, file_names):
-
-        reader = PdfReader(uploaded_file)
-
-        text = ''
-
-        for page in reader.pages:
-            text = text + (page.extract_text() or '')
-
-        pdf_texts.append({'file': file_name, 'text': text})
-
-    return pdf_texts
-
-
-# def chunk_pdfs(pdf_texts, user_id):
-
-#     results = []
-
-#     for pdf in pdf_texts:
-
-#         chunks = splitter.split_text(pdf['text'])
-
-#         if chunks:
-#             collection.upsert(
-#                 documents=chunks,
-#                 ids=[str(user_id) + '_' + pdf['file'] + '_c' + str(i) for i in range(len(chunks))],
-#                 metadatas=[{'source': pdf['file'], 'user_id': user_id} for i in range(len(chunks))]
-#             )
-
-#         results.append({'file': pdf['file'], 'chunks': len(chunks)})
-
-#     return results
-
-
-## for btach size ;;
-
-def chunk_pdfs(pdf_texts, user_id):
+def process_pdfs(uploaded_files, file_names, user_id):
 
     results = []
 
-    batch_size = 32
+    batch_size = 16
 
-    for pdf in pdf_texts:
+    for uploaded_file, file_name in zip(uploaded_files, file_names):
 
-        chunks = splitter.split_text(pdf['text'])
+        reader = PdfReader(uploaded_file, strict=False)
 
-        total_chunks = len(chunks)
+        total_chunks = 0
+        chunk_id = 0
 
-        for i in range(0, total_chunks, batch_size):
+        # Process one page at a time
+        for page_number, page in enumerate(reader.pages, start=1):
 
-            batch_chunks = chunks[i:i + batch_size]
+            text = page.extract_text() or ''
 
-            batch_ids = [
-                f"{user_id}_{pdf['file']}_c{j}"
-                for j in range(i, i + len(batch_chunks))
-            ]
+            if not text.strip():
+                del text
+                continue
 
-            batch_metadatas = [
-                {
-                    'source': pdf['file'],
-                    'user_id': user_id
-                }
-                for _ in batch_chunks
-            ]
+            # Create chunks for current page only
+            chunks = splitter.split_text(text)
 
-            collection.upsert(
-                documents=batch_chunks,
-                ids=batch_ids,
-                metadatas=batch_metadatas
-            )
+            # Insert chunks in small batches
+            for i in range(0, len(chunks), batch_size):
+
+                batch_chunks = chunks[i:i + batch_size]
+
+                batch_ids = [
+                    f"{user_id}_{file_name}_c{chunk_id + j}"
+                    for j in range(len(batch_chunks))
+                ]
+
+                batch_metadatas = [
+                    {
+                        'source': file_name,
+                        'user_id': user_id,
+                        'page': page_number
+                    }
+                    for _ in batch_chunks
+                ]
+
+                collection.upsert(
+                    documents=batch_chunks,
+                    ids=batch_ids,
+                    metadatas=batch_metadatas
+                )
+
+                chunk_id += len(batch_chunks)
+                total_chunks += len(batch_chunks)
+
+            # Release current page data
+            del chunks
+            del text
 
         results.append({
-            'file': pdf['file'],
+            'file': file_name,
             'chunks': total_chunks
         })
+
+        del reader
 
     return results
 
 
-## for batch size
+# ---------- List Documents ----------
 
 def list_documents(user_id):
 
-    metas = collection.get(where={'user_id': user_id}, include=['metadatas'])['metadatas']
+    metas = collection.get(
+        where={'user_id': user_id},
+        include=['metadatas']
+    )['metadatas']
 
     return sorted(set(m['source'] for m in metas))
 
 
+# ---------- RAG Answer ----------
+
 def get_answer(question, history, user_id):
 
-    if not collection.get(where={'user_id': user_id}, limit=1)['ids']:
-        return ('First upload a PDF, then ask your question.', '', [])
+    if not collection.get(
+        where={'user_id': user_id},
+        limit=1
+    )['ids']:
 
-    last_question = [m['content'] for m in history if m['role'] == 'user'][-1:]
+        return (
+            'First upload a PDF, then ask your question.',
+            '',
+            []
+        )
+
+    last_question = [
+        m['content']
+        for m in history
+        if m['role'] == 'user'
+    ][-1:]
+
     search_text = ' '.join(last_question + [question])
 
     result = collection.query(
@@ -127,11 +136,16 @@ def get_answer(question, history, user_id):
     context = '\n\n'.join(result['documents'][0])
 
     sources = []
+
     for meta in result['metadatas'][0]:
+
         if {'source': meta['source']} not in sources:
             sources.append({'source': meta['source']})
 
-    chat_history = '\n'.join(m['role'] + ': ' + m['content'] for m in history[-6:])
+    chat_history = '\n'.join(
+        m['role'] + ': ' + m['content']
+        for m in history[-6:]
+    )
 
     prompt = '''
     I will provide you question, previous chat history and the context which
